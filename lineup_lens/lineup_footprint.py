@@ -278,4 +278,4 @@ def for_match(mid):
                 impact=lineup_goal_context.evaluate(xi,history,sources,ga,t.get("formation"),league_priors[code])
                 team_goals=lineup_team_goals.evaluate(xi,history,sources,league_priors[code],lineup_team_goals.load_goals_for(db,code,tid,cutoff),ga,t.get("formation"))
             results.append({"name":t["name"],"lines":lines,"basis":code,"findings":findings,"replacements":replacements,"impact":impact,"team_goals":team_goals})
-    return {"ready":True,"teams":results,"note":"Πιλοτικό · Στις ευρωπαϊκές διοργανώσεις χρησιμοποιείται το διαθέσιμο εγχώριο ιστορικό. Γνώριμη επιλογή = συχνές βασικές συμμετοχές, όχι ισοδύναμη ποιότητα. Οι ατομικές ενδείξεις παραμένουν πιλοτικές."}
+    return {"ready":True,"teams":results,"note":("Ανάκτηση ενδεκάδας μετά τη σέντρα — όχι προαγωνιστική πρόβλεψη. " if d.get("late_recovered") else "")+"Πιλοτικό · Στις ευρωπαϊκές διοργανώσεις χρησιμοποιείται το διαθέσιμο εγχώριο ιστορικό. Γνώριμη επιλογή = συχνές βασικές συμμετοχές, όχι ισοδύναμη ποιότητα. Οι ατομικές ενδείξεις παραμένουν πιλοτικές."}

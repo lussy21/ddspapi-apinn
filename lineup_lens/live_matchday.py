@@ -31,6 +31,7 @@ def setup(db):
        announced jsonb, announced_at timestamptz, last_final_check timestamptz,
        archived boolean NOT NULL DEFAULT false, error text, updated_at timestamptz NOT NULL DEFAULT now())""")
     db.execute("ALTER TABLE lineup_live_fixtures ADD COLUMN IF NOT EXISTS pitch_checks integer[] NOT NULL DEFAULT '{}' ")
+    db.execute("ALTER TABLE lineup_live_fixtures ADD COLUMN IF NOT EXISTS late_announced jsonb, ADD COLUMN IF NOT EXISTS late_announced_at timestamptz, ADD COLUMN IF NOT EXISTS last_late_check timestamptz")
     db.execute("""CREATE TABLE IF NOT EXISTS lineup_live_discovery (
        competition_code text NOT NULL, local_date date NOT NULL,
        checked_at timestamptz NOT NULL DEFAULT now(), error text,
@@ -173,6 +174,26 @@ def pitch_recheck(row,stage):
     except Exception as exc:
         print(f"Live pitch retry {league} {mid}: {str(exc)[:180]}",flush=True)
 
+def recover_today(row):
+    # Explicit recovery for 29 Nov: never write a post-kickoff XI to announced.
+    mid,league,e=row["match_id"],row["competition_code"],row["event"]
+    with season_db.db() as db:
+        db.execute("UPDATE lineup_live_fixtures SET last_late_check=now() WHERE match_id=%s",(mid,))
+    try:
+        mod,tz=mod_for(league)
+        doc,status=get_summary(mod,e)
+        if status.get("state") not in ("in","post") or now()<row["kickoff_utc"]:
+            raise ValueError("No verified in-play or final status")
+        if status.get("state")=="post" and (not status.get("completed") or str(status.get("name","")).upper() not in FINAL_NAMES):
+            raise ValueError("Not a verified played final")
+        xi=parse_announced(league,e,doc)
+        with season_db.db() as db:
+            db.execute("""UPDATE lineup_live_fixtures SET late_announced=%s,late_announced_at=now(),updated_at=now()
+                WHERE match_id=%s AND announced IS NULL AND late_announced IS NULL AND NOT archived AND kickoff_utc<=now()""",(Jsonb(xi),mid))
+        print(f"Late XI recovered {league} {mid}: 22 verified starters after kickoff",flush=True)
+    except Exception as exc:
+        print(f"Late XI waiting {league} {mid}: {str(exc)[:180]}",flush=True)
+
 def finalcheck(row):
     mid,league,e=row["match_id"],row["competition_code"],row["event"]
     with season_db.db() as db:
@@ -246,8 +267,13 @@ def tick():
                             with season_db.db() as db:
                                 db.execute("UPDATE lineup_live_fixtures SET pitch_checks=ARRAY(SELECT DISTINCT unnest(pitch_checks || %s::integer[])) WHERE match_id=%s",([x for x in CHECKPOINTS if x>stage],row["match_id"]))
                             pitch_recheck(row,stage)
-                    elif mins<=-105 and (not row["last_final_check"] or (now()-row["last_final_check"]).total_seconds()>=900):
-                        finalcheck(row)
+                    elif mins<=0:
+                        if (row["kickoff_utc"].astimezone(ATHENS).date()==date(2026,11,29)
+                            and row["announced"] is None and row["late_announced"] is None
+                            and (not row["last_late_check"] or (now()-row["last_late_check"]).total_seconds()>=300)):
+                            recover_today(row)
+                        if mins<=-105 and (not row["last_final_check"] or (now()-row["last_final_check"]).total_seconds()>=900):
+                            finalcheck(row)
                 except Exception as exc:
                     print(f"Live check held {row['match_id']}: {str(exc)[:200]}",flush=True)
                     with season_db.db() as db:
@@ -272,7 +298,7 @@ def fixtures(day):
         s=sides(r["event"])
         result.append({"id":str(r["match_id"]),"utc_date":r["kickoff_utc"].isoformat(),"competition":r["competition_code"],
            "home_team":{"name":s["home"]["displayName"]},"away_team":{"name":s["away"]["displayName"]},
-           "status":r["status"],"ready":r["announced"] is not None,"archived":r["archived"]})
+           "status":r["status"],"ready":r["announced"] is not None or r["late_announced"] is not None or r["archived"],"archived":r["archived"],"late_recovered":r["announced"] is None and r["late_announced"] is not None})
     return {"data":result,"checked":sum(1 for r in discovered if not r["error"]),"errors":[r["competition_code"] for r in discovered if r["error"]],"total_competitions":len(archive.MODULES)}
 
 def lineup(mid):
@@ -285,7 +311,8 @@ def lineup(mid):
         links=archive.get_links(db,league)
         canonical=links["match"].get(mid,mid)
         final=db.execute("SELECT * FROM archive_matches WHERE match_id=%s AND competition_code=%s",(canonical,league)).fetchone()
-        snapshot=row["announced"]
+        snapshot=row["announced"] or row["late_announced"]
+        late_recovered=row["announced"] is None and row["late_announced"] is not None
         if final:
             # Final starters supersede any last-minute pre-match change.
             snapshot={}
@@ -294,7 +321,7 @@ def lineup(mid):
                 team=db.execute("SELECT team_name FROM archive_teams WHERE team_id=%s",(tid,)).fetchone()
                 ps=db.execute("""SELECT s.player_id,p.player_name,s.position_code,s.jersey_number AS shirt_number FROM archive_starters s JOIN archive_players p USING(player_id) WHERE s.match_id=%s AND s.team_id=%s""",(canonical,tid)).fetchall()
                 snapshot[side]={"id":tid,"name":team["team_name"],"players":ps}
-        out={"ready":bool(snapshot),"confirmed":bool(snapshot),"kickoff":row["kickoff_utc"].isoformat(),"competition":league,"status":row["status"],"archived":bool(final),"source":"ESPN","message":"Αναμονή επίσημων ενδεκάδων από ESPN."}
+        out={"ready":bool(snapshot),"confirmed":bool(snapshot),"kickoff":row["kickoff_utc"].isoformat(),"competition":league,"status":row["status"],"archived":bool(final),"source":"ESPN","late_recovered":late_recovered,"late_recovered_at":row["late_announced_at"].isoformat() if late_recovered else None,"message":"Αναμονή επίσημων ενδεκάδων από ESPN."}
         if not snapshot:return out
         for side in ("home","away"):
             t=snapshot[side]
