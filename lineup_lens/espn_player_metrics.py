@@ -250,7 +250,7 @@ def tick():
         # Then independently validate the remaining historical games as well.
         quality_ready=db.execute("SELECT to_regclass('public.lineup_data_quality') AS t").fetchone()["t"]
         quality_join="LEFT JOIN lineup_data_quality q ON q.match_id=a.match_id" if quality_ready else ""
-        priority="CASE WHEN q.best_starters=22 THEN 1 ELSE 0 END" if quality_ready else "0"
+        priority="CASE WHEN q.best_starters=22 AND q.conflicts=0 THEN 1 ELSE 0 END" if quality_ready else "CASE WHEN true THEN 0 ELSE 1 END"
         m=db.execute(f"""WITH recent AS (
             SELECT a.competition_code,max(s.last_attempt_at) last_attempt
             FROM lineup_espn_stats_state s JOIN archive_matches a USING(match_id)
