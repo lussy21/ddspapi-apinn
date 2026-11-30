@@ -12,6 +12,7 @@
 <section class="panel"><p class="eyebrow">ΕΠΙΛΟΓΗ ΑΓΩΝΑ</p><div class="chooser"><input id="day" type="date" aria-label="Ημερομηνία αγώνων"><button id="search">Αγώνες</button><select id="fixture" aria-label="Επιλογή αγώνα"><option value="">— Φόρτωση αγώνων —</option></select></div><p class="subtle" id="fixtureHint">ESPN • Φόρτωση σημερινών αγώνων…</p></section>
 <section class="panel" id="archivePanel">
 <p class="eyebrow">ΠΡΑΓΜΑΤΙΚΟ ΙΣΤΟΡΙΚΟ ΒΑΣΙΚΩΝ • ΣΕΖΟΝ 2026–27</p>
+<details style="font-size:12px;color:#93a4a6;margin:6px 0"><summary id="qualitySummary">Έλεγχος δεδομένων: αναμονή…</summary><div id="qualityDetails"></div></details>
 <p class="subtle" id="archiveNote">Η ιστορική βάση εμφανίζει μόνο επιβεβαιωμένους παλιούς αγώνες. Δεν είναι η σημερινή ενδεκάδα.</p>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px">
 <select id="archiveLeague" style="min-width:0;background:#102127;color:#e9f4ed;border:1px solid #395158;border-radius:9px;padding:10px">
@@ -3124,6 +3125,9 @@ async function refreshFootprint(){
         body.append(make('div',label+': μ.ό. σεζόν '+fixed(g.baseline)+' → '+fixed(g.current)+(g.status==='historical'?' (χωρίς διόρθωση XI)':'')+(g.small_sample?' · μικρό δείγμα':'')+' · '+(g.reason||'')));
       }
     }
+    const q=team.quality;
+    if(q&&q.matches>0){const incomplete=q.covered<q.matches||q.conflicts>0;sum.append(make('small','Κάλυψη ιστορικού: '+q.covered+'/'+q.matches+(q.conflicts?' · διαφωνίες πηγών':'')+(q.pending?' · εκκρεμεί έλεγχος':''),'display:block;text-align:center;font-size:10px;color:'+(incomplete?'#f0c46c':'#a9b9be')))}
+    else sum.append(make('small','Κάλυψη ιστορικού: μη ελεγμένη','display:block;text-align:center;font-size:10px;color:#f0c46c'));
     const gs=team.team_goals;
     const hint=!gs||gs.for_goals?.status==='unknown'?'Ανεπαρκή στοιχεία':(gs.for_goals?.status==='historical'||gs.against_goals?.status==='historical')?'Μερική αξιολόγηση XI':(gs.for_goals?.small_sample||gs.against_goals?.small_sample)?'Μικρό δείγμα':'';
     if(hint)sum.append(make('small',hint,'display:block;color:#f0c46c;text-align:center;font-size:10px'));
@@ -3241,6 +3245,8 @@ async function appendPrivatePlayerStats(pop,p,t){
   if(!root.isConnected)return;
   root.replaceChildren();
   const head=document.createElement('small');head.textContent='Σεζόν • '+d.competition+' • '+d.starts+' καταγεγραμμένες βασικές συμμετοχές';root.append(head);
+  if(d.quality?.conflicts){const warning=document.createElement('div');warning.style.color='#f0c46c';warning.textContent='⚠ '+d.quality.conflicts+' αγώνες με διαφωνία γκολ/ασίστ μεταξύ πηγών.';root.append(warning)}
+  if(d.sources.length&&Math.min(...['minutes','goals','assists'].map(k=>d.sources[0].metrics[k]?.matches||0))<d.starts){const warning=document.createElement('div');warning.style.color='#f0c46c';warning.textContent='⚠ Ελλιπή βασικά στοιχεία σε σχέση με τις καταγεγραμμένες ενάρξεις.';root.append(warning)}
   if(!d.sources.length){let n=document.createElement('div');n.textContent='Δεν υπάρχουν ακόμη ατομικά στοιχεία.';root.append(n);return}
   for(const src of d.sources){
    const h=document.createElement('div');h.style.cssText='color:#b4f05b;font-weight:700;margin:7px 0 3px';h.textContent=(src.source==='11footy'?'11footy (CC BY-NC 4.0)':src.source==='fpl_elo'?'FPL-Elo Insights':src.source==='espn'?'ESPN':'Soccer Data')+' • '+src.matches+' καταγεγραμμένοι αγώνες'+(src.scope==='starts'?' (βασικός)':'')+(src===d.sources[0]?' · πληρέστερη κάλυψη':'');root.append(h);
@@ -3317,6 +3323,19 @@ window.addEventListener('scroll',closeWin,{passive:true});
 window.addEventListener('resize',closeWin);
 function view(){closeWin();renderWinTeams();queueFootprint();let t=teams[side];$('homeTab').classList.toggle('active',side===0);$('awayTab').classList.toggle('active',side===1);['homeTab','awayTab'].forEach((id,i)=>{$(id).childNodes[0].textContent=teams[i].name+' ';$(id).querySelector('span').textContent=teams[i].formation||'Σύστημα άγνωστο'});let rows=arrange(t.starting_xi||[],t.formation);const root=$('pitchLines');root.replaceChildren();root.parentElement.classList.toggle('dual-stats',!!t.domestic);$('pitchLines').parentElement.classList.toggle('unknown-layout',!t.formation&&!!t.starting_xi.length);rows.forEach(line=>{let r=document.createElement('div');r.className='players';line.forEach(p=>{let d=document.createElement('div');d.className='player'+(side===1?' away':'');let shirt=document.createElement('div');shirt.className='shirt';shirt.textContent=p.number??'•';applyClubKit(shirt,t);let name=document.createElement('div');name.className='name';name.textContent=p.name||'Άγνωστος';let st=document.createElement('div');let val=Number.isFinite(p.starts)?p.starts:null;let ratio=val!==null&&t.played>0&&t.verified===true?val/t.played:null;st.className='starts '+(ratio===null?'empty':ratio<.5?'low':ratio<.8?'mid':'');st.textContent=val===null?'—':(Number.isInteger(t.played)&&t.played>0?`${t.verified===true?'':'≥'}${val}/${t.played}`:`${t.verified===true?'':'≥'}${val}/—`);if(t.domestic){st.classList.add('dual');st.textContent=({UCL:'CL',UEL:'EL',UECL:'ECL'}[t.competition]||t.competition)+' '+st.textContent;let ds=document.createElement('div');let n=p.domestic_starts,m=t.domestic.played;let rr=Number.isInteger(n)&&m>0&&t.domestic.complete?n/m:null;ds.className='starts dual '+(rr===null?'empty':rr<.5?'low':rr<.8?'mid':'');ds.textContent=(t.domestic.league||'ΠΡΩΤ')+' '+(Number.isInteger(n)&&m>0?(t.domestic.complete?'':'≥')+n+'/'+m:'—');ds.title='Βασικές συμμετοχές στο εγχώριο πρωτάθλημα πριν από τον αγώνα. Παύλα: άγνωστη αντιστοίχιση ή μη διαθέσιμα δεδομένα.';d.append(shirt,name,st,ds)}else d.append(shirt,name,st);if(['live','archive'].includes(dataMode)){d.classList.add('win-tap');d.tabIndex=0;d.setAttribute('role','button');d.setAttribute('aria-label','Νίκες με '+p.name+' βασικό');d.onclick=()=>showWin(p,t,d);d.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();showWin(p,t,d)}}}r.append(d)});root.append(r)});let counted=t.starting_xi.filter(p=>Number.isFinite(p.starts));$('coreCount').textContent=t.verified===true&&counted.length&&t.played?counted.filter(p=>p.starts/t.played>=.8).length:'—';$('rareCount').textContent=t.verified===true&&counted.length&&t.played?counted.filter(p=>p.starts/t.played<.5).length:'—';$('loadStats').disabled=true;$('refresh').disabled=dataMode==='archive';$('watch').disabled=true;$('demoWarning').classList.toggle('hidden',real);$('predictionWarning').classList.toggle('hidden',dataMode==='archive'||!real||$('lineupStatus').dataset.confirmed==='yes'||!teams.some(team=>(team.starting_xi||[]).length));$('archiveWarning').classList.toggle('hidden',dataMode!=='archive');$('mode').textContent=dataMode==='archive'?'ΙΣΤΟΡΙΚΟ':real?'ESPN':'—';$('pitchHeading').textContent=dataMode==='archive'?'Πραγματική 11άδα παλιού αγώνα':'Οι 11 βασικοί';$('pitchSubheading').textContent=dataMode==='archive'?'Θέσεις παικτών • 11footy ιστορικό':'Επίσημες ενάρξεις σε ολόκληρη τη σεζόν';$('coreLabel').textContent=dataMode==='archive'?'Σταθεροί βασικοί (≥80% ιστορικού)':'Σταθεροί βασικοί (≥80% όλης της σεζόν)';$('rareLabel').textContent=dataMode==='archive'?'Λίγες εκκινήσεις (<50% ιστορικού)':'Λίγες ενάρξεις φέτος (<50%)';$('pitchFootnote').textContent=dataMode==='archive'?'Οι παίκτες και οι θέσεις είναι από την τελευταία αποθηκευμένη πραγματική ενδεκάδα. Οι αριθμοί αναφέρονται στους προηγούμενους αγώνες μαζί με αυτόν, έως την ημερομηνία που φαίνεται επάνω. Το σχήμα προκύπτει από τις καταγεγραμμένες θέσεις. Δεν είναι πρόβλεψη ή σημερινή 11άδα. Πηγή '+archiveSource+(archiveSource==='11footy'?' (CC BY-NC 4.0).':' (ESPN, ιδιωτική έρευνα).'):livePitchFootnote+(t.domestic?' • Πάνω: Ευρώπη. Κάτω: εγχώριο πρωτάθλημα. — = άγνωστα στοιχεία, ≥ = μερικό αρχείο.':'')}
 async function api(path){let r=await fetch(path,{cache:'no-store'});let d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Σφάλμα σύνδεσης '+r.status);return d}
+async function refreshQuality(){
+ try{
+  const d=await api('/api/data-quality');
+  if(!d.ready){$('qualitySummary').textContent='Έλεγχος δεδομένων: αναμονή πρώτης καταγραφής';return}
+  const n=d.leagues.reduce((s,r)=>s+r.matches,0),covered=d.leagues.reduce((s,r)=>s+r.covered,0),conflicts=d.leagues.reduce((s,r)=>s+r.conflicts,0);
+  const stale=Date.now()-new Date(d.checked_at).getTime()>1200000;
+  $('qualitySummary').textContent='Έλεγχος δεδομένων: '+covered+'/'+n+' αγώνες με 22 βασικούς · '+(n-covered)+' κενά'+(conflicts?' · '+conflicts+' διαφωνίες':'')+(stale?' · παλιός έλεγχος':'');
+  $('qualitySummary').style.color=stale||covered<n||conflicts?'#f0c46c':'#80dca0';
+  const root=$('qualityDetails');root.replaceChildren();
+  for(const r of d.leagues){const p=document.createElement('div');p.textContent=r.competition_code+': '+r.covered+'/'+r.matches+' · '+r.compared+' διασταυρωμένες συμμετοχές · '+r.conflicts+' διαφωνίες γκολ/ασίστ';root.append(p)}
+  const note=document.createElement('small');note.textContent='Κάλυψη 22 βασικών με λεπτά/γκολ/ασίστ από μία πηγή. Δεν εγγυάται πλήρη στατιστικά αλλαγών ή xG. Τελευταίος έλεγχος: '+new Date(d.checked_at).toLocaleString('el-GR',{timeZone:'Europe/Athens'});root.append(note);
+ }catch(e){$('qualitySummary').textContent='Έλεγχος δεδομένων: προσωρινά μη διαθέσιμος'}
+}
 async function listMatches(quiet=false){
  try{
   if(!quiet)say('Φορτώνονται οι αγώνες της ημέρας…');
@@ -3467,5 +3486,5 @@ $('archiveLeague').onchange=()=>{ $('archiveResults').textContent='';loadArchive
 $('archiveShow').onclick=showArchiveTeam;
 loadArchiveTeams();
 
-view();listMatches();setInterval(async()=>{await listMatches(true);if(dataMode==='live'&&$('fixture').value)await getLineup(true)},30000);
+view();listMatches();refreshQuality();setInterval(refreshQuality,600000);setInterval(async()=>{await listMatches(true);if(dataMode==='live'&&$('fixture').value)await getLineup(true)},30000);
 </script></body></html>

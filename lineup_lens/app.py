@@ -918,11 +918,24 @@ if KEY and season_db.enabled() and os.getenv("LINEUP_SOCCER_STATS","1")=="1":
     import soccer_stats_archive
     threading.Thread(target=soccer_stats_archive.loop,args=(api,usage),daemon=True,name="soccer-stats-pl-pilot").start()
 
-# Independent ESPN historical player stats. Eight leagues, persistent checkpoints,
+# Independent ESPN historical player stats. All supported leagues, persistent checkpoints,
 # no Soccer Data calls and no changes to the confirmed lineup archive.
 if season_db.enabled() and PASS and os.getenv("LINEUP_ESPN_PLAYER_STATS","1")=="1":
     import espn_player_metrics
     threading.Thread(target=espn_player_metrics.loop,daemon=True,name="private-espn-player-metrics").start()
+
+# Independent data coverage monitoring; refreshes while the service is awake.
+if season_db.enabled() and PASS:
+    import data_quality
+    threading.Thread(target=data_quality.loop,daemon=True,name="private-data-quality").start()
+
+@app.get("/api/data-quality")
+def data_quality_status():
+    if not PASS or not season_db.enabled():raise Problem("Μη διαθέσιμος έλεγχος.",503)
+    import data_quality
+    response=jsonify(data_quality.summary())
+    response.headers["Cache-Control"]="no-store, private"
+    return response
 
 # Private, non-commercial 11footy stats backfill. Separate storage; no API calls.
 def _private_11footy_stats_backfill():

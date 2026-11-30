@@ -1,4 +1,4 @@
-"""Verified ESPN historical player stats for eight direct-ID domestic leagues.
+"""Verified ESPN historical player stats for all supported competitions.
 
 Separate data source; never writes SharpVision or the official lineup archive.
 Minutes are reconstructed on the 0--90 regulation clock from explicit substitutions
@@ -14,7 +14,10 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 LEAGUES = {"BE1":"bel.1","DK1":"den.1","GR1":"gre.1","NL1":"ned.1",
-           "NO1":"nor.1","SC1":"sco.1","SE1":"swe.1","TR1":"tur.1"}
+           "NO1":"nor.1","SC1":"sco.1","SE1":"swe.1","TR1":"tur.1",
+           "DE2":"ger.2","UCL":"uefa.champions","UEL":"uefa.europa","UECL":"uefa.europa.conf",
+           "PL":"eng.1","SA":"ita.1","LL":"esp.1","BL":"ger.1","L1":"fra.1"}
+MIXED={"PL","SA","LL","BL","L1"}
 LOCK = 614439873
 MATCH_OFFSET=500_000_000
 TEAM_OFFSET=1_000_000_000
@@ -140,8 +143,18 @@ def player_row(p,tid):
          "minutes":exit_-entry,"metrics":data}
     return pid,row,(entry if ins else None),(clocks[-1] if outs else None),loss
 
-def parse(doc,match,expected):
-    mid=match["match_id"]
+def parse(doc,match,expected,team_links=None,player_links=None,blocked=(),canonical_names=None,compatible=None):
+    # Source IDs are namespaced; never guess a mixed-provider mapping.
+    team_links=team_links or {}
+    player_links=player_links or {}
+    canonical_names=canonical_names or {}
+    def team_id(raw):
+        value=sid(raw,TEAM_OFFSET)
+        return team_links.get(value,value)
+    def player_id(raw):
+        if raw in blocked:raise InvalidStats("Blocked source player identity")
+        return player_links.get(raw,raw)
+    mid=match.get("source_match_id",match["match_id"])
     header=doc.get("header") or {}
     if sid(header.get("id"),MATCH_OFFSET)!=mid:raise InvalidStats("Wrong event")
     comps=header.get("competitions") or []
@@ -154,7 +167,7 @@ def parse(doc,match,expected):
     if len(competitors)!=2:raise InvalidStats("Expected two final scores")
     actual={}
     for c in competitors:
-        team=sid((c.get("team") or {}).get("id") or c.get("id"),TEAM_OFFSET)
+        team=team_id((c.get("team") or {}).get("id") or c.get("id"))
         score=metric(c.get("score"))
         if score is None or team in actual:raise InvalidStats("Invalid final score")
         actual[team]=score
@@ -163,9 +176,9 @@ def parse(doc,match,expected):
         raise InvalidStats("Final score/team mismatch")
     groups=doc.get("rosters") or []
     if len(groups)!=2:raise InvalidStats("Missing full team rosters")
-    seen=set();team_rows={};all_ids=set()
+    seen=set();team_rows={};all_ids=set();source_ids=set()
     for g in groups:
-        tid=sid((g.get("team") or {}).get("id"),TEAM_OFFSET)
+        tid=team_id((g.get("team") or {}).get("id"))
         if tid not in actual or tid in seen:raise InvalidStats("Roster team mismatch")
         seen.add(tid)
         roster=g.get("roster") or []
@@ -173,9 +186,18 @@ def parse(doc,match,expected):
         rows=[];incoming=Counter();outgoing=Counter();dismissals=0;starters=set()
         for p in roster:
             pid,row,entry,exit_,loss=player_row(p,tid)
-            if pid in all_ids:raise InvalidStats("Duplicate player")
-            all_ids.add(pid)
+            if pid in source_ids:raise InvalidStats("Duplicate source player")
+            source_ids.add(pid)
             if row is None:continue
+            raw_pid=pid
+            pid=player_id(pid)
+            row["player_id"]=pid
+            if pid in all_ids:raise InvalidStats("Duplicate canonical played player")
+            all_ids.add(pid)
+            if compatible and pid in canonical_names and not compatible(canonical_names[pid],row["player_name"]):
+                raise InvalidStats("Canonical player name mismatch")
+            if compatible and raw_pid not in player_links and pid not in canonical_names and any(compatible(n,row["player_name"]) for n in canonical_names.values()):
+                raise InvalidStats("Unresolved possible canonical player identity")
             if row["started"]:starters.add(pid)
             if entry is not None:incoming[entry]+=1
             if exit_ is not None:outgoing[exit_]+=1
@@ -224,20 +246,28 @@ def tick():
         setup(db)
         if not db.execute("SELECT pg_try_advisory_xact_lock(%s) ok",(LOCK,)).fetchone()["ok"]:
             return 15
-        # Round-robin across leagues by most recent attempt, newest matches first.
-        m=db.execute("""WITH recent AS (
+        # Prioritize fixtures not yet covered by any complete starter source.
+        # Then independently validate the remaining historical games as well.
+        quality_ready=db.execute("SELECT to_regclass('public.lineup_data_quality') AS t").fetchone()["t"]
+        quality_join="LEFT JOIN lineup_data_quality q ON q.match_id=a.match_id" if quality_ready else ""
+        priority="CASE WHEN q.best_starters=22 AND q.conflicts=0 THEN 1 ELSE 0 END" if quality_ready else "CASE WHEN true THEN 0 ELSE 1 END"
+        m=db.execute(f"""WITH recent AS (
             SELECT a.competition_code,max(s.last_attempt_at) last_attempt
             FROM lineup_espn_stats_state s JOIN archive_matches a USING(match_id)
             GROUP BY a.competition_code)
-            SELECT a.match_id,a.competition_code,a.home_team_id,a.away_team_id,r.home_goals,r.away_goals
+            SELECT a.match_id,a.competition_code,a.home_team_id,a.away_team_id,r.home_goals,r.away_goals,
+            COALESCE(l.source_id,CASE WHEN a.match_id BETWEEN 500000001 AND 999999999 THEN a.match_id END) source_match_id
             FROM archive_matches a JOIN archive_match_results r USING(match_id)
             LEFT JOIN lineup_espn_stats_state s USING(match_id)
             LEFT JOIN recent z ON z.competition_code=a.competition_code
+            LEFT JOIN archive_source_links l ON l.competition_code=a.competition_code AND l.kind='match' AND l.canonical_id=a.match_id
+            {quality_join}
             WHERE a.season_year=2026 AND a.competition_code=ANY(%s)
             AND r.home_goals IS NOT NULL AND r.away_goals IS NOT NULL
-            AND a.kickoff_utc<now() AND a.match_id BETWEEN 500000001 AND 999999999
+            AND a.kickoff_utc<now() AND (l.source_id IS NOT NULL OR a.match_id BETWEEN 500000001 AND 999999999)
             AND (s.match_id IS NULL OR (s.status='retry' AND s.retry_at<=now()))
-            ORDER BY z.last_attempt NULLS FIRST,a.kickoff_utc DESC,a.match_id LIMIT 1""",(list(LEAGUES),)).fetchone()
+            ORDER BY {priority},
+            z.last_attempt NULLS FIRST,a.kickoff_utc DESC,a.match_id LIMIT 1""",(list(LEAGUES),)).fetchone()
         if not m:return 300
         mid=m["match_id"]
         expected={}
@@ -246,7 +276,20 @@ def tick():
         try:
             if len(expected)!=2 or any(len(v)!=11 for v in expected.values()):
                 raise InvalidStats("Archive XI incomplete")
-            rows=parse(fetch(m["competition_code"],mid),m,expected)
+            code=m["competition_code"]
+            opts={}
+            if code in MIXED:
+                import archive_daily
+                from archive_espn_pl_delta import compatible
+                links=archive_daily.get_links(db,code)
+                # Retain exact canonical IDs already established in the lineup archive.
+                names=db.execute("""SELECT DISTINCT p.player_id,p.player_name FROM archive_players p
+                  JOIN archive_starters s USING(player_id) JOIN archive_matches a USING(match_id)
+                  WHERE a.competition_code=%s AND a.season_year=2026""",(code,)).fetchall()
+                opts=dict(team_links=links["team"],player_links=links["player"],
+                          blocked=links["blocked_player"],canonical_names={p["player_id"]:p["player_name"] for p in names},
+                          compatible=compatible)
+            rows=parse(fetch(code,m["source_match_id"]),m,expected,**opts)
         except Exception as exc:
             limited=isinstance(exc,HTTPError) and exc.code==429
             delay=86400 if isinstance(exc,InvalidStats) else 3600
@@ -264,7 +307,7 @@ def tick():
               VALUES(%s,'complete',%s) ON CONFLICT(match_id) DO UPDATE SET
               status='complete',player_rows=excluded.player_rows,last_attempt_at=now(),retry_at=NULL,last_error=NULL""",(mid,len(rows)))
         print("ESPN stats verified",m["competition_code"],mid,len(rows),"played players",flush=True)
-        return 2
+        return 5
 
 def loop():
     time.sleep(10)

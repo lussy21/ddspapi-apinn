@@ -71,5 +71,10 @@ def get_stats(mode,mid,tid,pid):
               AND team_id=%s AND canonical_player_id=%s AND kickoff_utc{op}%s""",args).fetchall()
             if rows:sources.append(totals(rows,"fpl_elo",scope="starts"))
         sources.sort(key=lambda src:(min(src["metrics"].get(k,{}).get("matches",0) for k in ("minutes","goals","assists")),src["matches"]),reverse=True)
-        return {"competition":code,"starts":n,"cutoff":cutoff.isoformat(),"inclusive":mode=="archive","sources":sources,
+        quality=None
+        if db.execute("SELECT to_regclass('public.lineup_data_quality_conflicts') t").fetchone()["t"]:
+            quality=db.execute(f"""SELECT count(*)::int conflicts FROM lineup_data_quality_conflicts q
+              JOIN archive_matches a USING(match_id) WHERE a.season_year=2026 AND a.competition_code=%s
+              AND q.team_id=%s AND q.player_id=%s AND a.kickoff_utc{op}%s""",args).fetchone()
+        return {"quality":quality,"competition":code,"starts":n,"cutoff":cutoff.isoformat(),"inclusive":mode=="archive","sources":sources,
                 "note":"Καταγεγραμμένες συμμετοχές στην ίδια ομάδα/διοργάνωση. Οι πηγές δεν αθροίζονται."}
