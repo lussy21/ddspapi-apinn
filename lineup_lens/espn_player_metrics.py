@@ -176,7 +176,7 @@ def parse(doc,match,expected,team_links=None,player_links=None,blocked=(),canoni
         raise InvalidStats("Final score/team mismatch")
     groups=doc.get("rosters") or []
     if len(groups)!=2:raise InvalidStats("Missing full team rosters")
-    seen=set();team_rows={};all_ids=set()
+    seen=set();team_rows={};all_ids=set();source_ids=set()
     for g in groups:
         tid=team_id((g.get("team") or {}).get("id"))
         if tid not in actual or tid in seen:raise InvalidStats("Roster team mismatch")
@@ -186,13 +186,18 @@ def parse(doc,match,expected,team_links=None,player_links=None,blocked=(),canoni
         rows=[];incoming=Counter();outgoing=Counter();dismissals=0;starters=set()
         for p in roster:
             pid,row,entry,exit_,loss=player_row(p,tid)
+            if pid in source_ids:raise InvalidStats("Duplicate source player")
+            source_ids.add(pid)
             if row is None:continue
+            raw_pid=pid
             pid=player_id(pid)
             row["player_id"]=pid
             if pid in all_ids:raise InvalidStats("Duplicate canonical played player")
             all_ids.add(pid)
             if compatible and pid in canonical_names and not compatible(canonical_names[pid],row["player_name"]):
                 raise InvalidStats("Canonical player name mismatch")
+            if compatible and raw_pid not in player_links and pid not in canonical_names and any(compatible(n,row["player_name"]) for n in canonical_names.values()):
+                raise InvalidStats("Unresolved possible canonical player identity")
             if row["started"]:starters.add(pid)
             if entry is not None:incoming[entry]+=1
             if exit_ is not None:outgoing[exit_]+=1
@@ -243,7 +248,10 @@ def tick():
             return 15
         # Prioritize fixtures not yet covered by any complete starter source.
         # Then independently validate the remaining historical games as well.
-        m=db.execute("""WITH recent AS (
+        quality_ready=db.execute("SELECT to_regclass('public.lineup_data_quality') AS t").fetchone()["t"]
+        quality_join="LEFT JOIN lineup_data_quality q ON q.match_id=a.match_id" if quality_ready else ""
+        priority="CASE WHEN q.best_starters=22 THEN 1 ELSE 0 END" if quality_ready else "0"
+        m=db.execute(f"""WITH recent AS (
             SELECT a.competition_code,max(s.last_attempt_at) last_attempt
             FROM lineup_espn_stats_state s JOIN archive_matches a USING(match_id)
             GROUP BY a.competition_code)
@@ -253,11 +261,12 @@ def tick():
             LEFT JOIN lineup_espn_stats_state s USING(match_id)
             LEFT JOIN recent z ON z.competition_code=a.competition_code
             LEFT JOIN archive_source_links l ON l.competition_code=a.competition_code AND l.kind='match' AND l.canonical_id=a.match_id
+            {quality_join}
             WHERE a.season_year=2026 AND a.competition_code=ANY(%s)
             AND r.home_goals IS NOT NULL AND r.away_goals IS NOT NULL
             AND a.kickoff_utc<now() AND (l.source_id IS NOT NULL OR a.match_id BETWEEN 500000001 AND 999999999)
             AND (s.match_id IS NULL OR (s.status='retry' AND s.retry_at<=now()))
-            ORDER BY CASE WHEN EXISTS (SELECT 1 FROM lineup_private_match_stats p WHERE p.match_id=a.match_id AND p.source='11footy' AND p.release_name='11footy-2026-11-10' GROUP BY p.match_id HAVING count(DISTINCT p.player_id) FILTER (WHERE p.metrics->>'goals' IS NOT NULL AND p.metrics->>'assists' IS NOT NULL AND p.metrics->>'minutes_played' IS NOT NULL)>=22) THEN 1 ELSE 0 END,
+            ORDER BY {priority},
             z.last_attempt NULLS FIRST,a.kickoff_utc DESC,a.match_id LIMIT 1""",(list(LEAGUES),)).fetchone()
         if not m:return 300
         mid=m["match_id"]
