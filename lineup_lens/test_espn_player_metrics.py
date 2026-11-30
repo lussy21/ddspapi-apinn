@@ -32,6 +32,20 @@ class EspnVerifiedTest(unittest.TestCase):
         self.assertEqual(sum(r["minutes"] for r in rows),1960)
         self.assertEqual(p[1500000021]["metrics"]["goals_conceded"],1)
         self.assertNotIn("goals_conceded",p[1500000022]["metrics"])
+    def test_mapped_fixture_teams_and_players(self):
+        d,m,x=sheet()
+        m.update(match_id=321,source_match_id=500000001,home_team_id=10,away_team_id=20)
+        teams={1000000001:10,1000000002:20}
+        players={pid:pid-1500000000 for group in x.values() for pid in group}
+        expected={teams[t]:{players[p] for p in ids} for t,ids in x.items()}
+        rows=parse(d,m,expected,team_links=teams,player_links=players)
+        self.assertEqual({r["team_id"] for r in rows},{10,20})
+        self.assertEqual({r["player_id"] for r in rows if r["started"]},set(players.values()))
+        self.assertTrue(any(r["player_id"]==1500000012 for r in rows))
+    def test_blocked_and_wrong_name_rejected(self):
+        d,m,x=sheet()
+        with self.assertRaises(InvalidStats):parse(d,m,x,blocked={1500000001})
+        with self.assertRaises(InvalidStats):parse(d,m,x,canonical_names={1500000001:"Wrong"},compatible=lambda a,b:a==b)
     def test_missing_goals_not_zero(self):
         d,m,x=sheet();d["rosters"][0]["roster"][1]["stats"]=[s for s in d["rosters"][0]["roster"][1]["stats"] if s["name"]!="totalGoals"]
         with self.assertRaises(InvalidStats):parse(d,m,x)
