@@ -892,6 +892,22 @@ def live_fixtures():
     except ValueError:raise Problem("Μη έγκυρη ημερομηνία")
     return jsonify(live_matchday.fixtures(day))
 
+@app.post("/api/live-lineup/collect")
+def collect_live_lineup():
+    if not PASS or not season_db.enabled():raise Problem("Μη διαθέσιμη χειροκίνητη συλλογή.",503)
+    if not request.is_json or request.headers.get("Sec-Fetch-Site")=="cross-site":
+        raise Problem("Μη έγκυρο αίτημα.",400)
+    body=request.get_json(silent=True)
+    mid=body.get("match_id") if isinstance(body,dict) else None
+    if isinstance(mid,bool) or not isinstance(mid,(str,int)) or not str(mid).isdigit():
+        raise Problem("Μη έγκυρος αγώνας.")
+    mid=int(mid)
+    if not 500000000<mid<1000000000:raise Problem("Μη έγκυρος αγώνας.")
+    try:response=jsonify(live_matchday.manual_collect(mid))
+    except ValueError as exc:raise Problem(str(exc))
+    response.headers["Cache-Control"]="no-store, private"
+    return response
+
 @app.get("/api/live-lineup")
 def live_lineup():
     try:
