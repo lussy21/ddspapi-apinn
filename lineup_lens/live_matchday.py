@@ -32,6 +32,7 @@ def setup(db):
        archived boolean NOT NULL DEFAULT false, error text, updated_at timestamptz NOT NULL DEFAULT now())""")
     db.execute("ALTER TABLE lineup_live_fixtures ADD COLUMN IF NOT EXISTS pitch_checks integer[] NOT NULL DEFAULT '{}' ")
     db.execute("ALTER TABLE lineup_live_fixtures ADD COLUMN IF NOT EXISTS late_announced jsonb, ADD COLUMN IF NOT EXISTS late_announced_at timestamptz, ADD COLUMN IF NOT EXISTS last_late_check timestamptz")
+    db.execute("ALTER TABLE lineup_live_fixtures ADD COLUMN IF NOT EXISTS last_manual_check timestamptz")
     db.execute("""CREATE TABLE IF NOT EXISTS lineup_live_discovery (
        competition_code text NOT NULL, local_date date NOT NULL,
        checked_at timestamptz NOT NULL DEFAULT now(), error text,
@@ -118,6 +119,71 @@ def parse_announced(league,e,doc):
         elif m[side].get("position_unavailable"):
             print(f"Live pitch unavailable {league} {e['id']} {side}: formation={str(group.get('formation'))[:30]} places={[p.get('formationPlace') for p in group.get('roster',[]) if p.get('starter') is True]}",flush=True)
     return {k:m[k] for k in ("home","away")}
+
+def manual_mode(row, status, checked_at):
+    """Classify a fresh response without backdating an XI."""
+    name=str(status.get("name","")).upper()
+    if any(x in name for x in ("POSTPONED","CANCELED","CANCELLED","ABANDONED")):
+        raise ValueError("Ο αγώνας δεν είναι διαθέσιμος.")
+    if checked_at<row["kickoff_utc"] and status.get("state")=="pre" and not status.get("completed"):
+        return "pre"
+    if checked_at>=row["kickoff_utc"] and (status.get("state")=="in" or
+        (status.get("state")=="post" and status.get("completed") and name in FINAL_NAMES)):
+        return "late"
+    raise ValueError("Δεν επιβεβαιώθηκε ακόμη η κατάσταση του αγώνα.")
+
+def manual_collect(mid):
+    """One bounded ESPN request for a selected fixture; never spend scheduled checks."""
+    with season_db.db() as db:
+        setup(db)
+        row=db.execute("SELECT * FROM lineup_live_fixtures WHERE match_id=%s",(mid,)).fetchone()
+        if not row:raise ValueError("Ο αγώνας δεν βρέθηκε.")
+        if row["archived"]:
+            return {"status":"archived","message":"Οι τελικές ενδεκάδες υπάρχουν ήδη στο αρχείο."}
+        if row["status"]=="unavailable":
+            return {"status":"unavailable","message":"Ο αγώνας δεν είναι διαθέσιμος."}
+        # Atomic per-fixture throttle, including concurrent presses and browser tabs.
+        claimed=db.execute("""UPDATE lineup_live_fixtures SET last_manual_check=now()
+          WHERE match_id=%s AND NOT archived AND status<>'unavailable'
+          AND (last_manual_check IS NULL OR last_manual_check<=now()-interval '30 seconds')
+          RETURNING last_manual_check""",(mid,)).fetchone()
+        if not claimed:
+            return {"status":"cooldown","message":"Έγινε ήδη αίτημα. Δοκίμασε ξανά σε 30 δευτερόλεπτα."}
+    league,e=row["competition_code"],row["event"]
+    try:
+        mod,tz=mod_for(league)
+        doc,status=get_summary(mod,e)
+        mode=manual_mode(row,status,now())
+        xi=parse_announced(league,e,doc)
+    except ValueError as exc:
+        print(f"Manual XI unavailable {league} {mid}: {str(exc)[:180]}",flush=True)
+        return {"status":"waiting","message":"Το ESPN δεν έδωσε ακόμη δύο επιβεβαιωμένες ενδεκάδες. Δεν άλλαξαν τα αποθηκευμένα στοιχεία."}
+    except Exception as exc:
+        print(f"Manual XI source error {league} {mid}: {type(exc).__name__}",flush=True)
+        return {"status":"source_error","message":"Προσωρινό πρόβλημα σύνδεσης με ESPN. Τα αποθηκευμένα στοιχεία διατηρήθηκαν."}
+    with season_db.db() as db:
+        if mode=="pre":
+            # Use a compare-and-swap to avoid overwriting a concurrent scheduled write.
+            # No pre-match timestamp may be created after kickoff.
+            saved=db.execute("""UPDATE lineup_live_fixtures SET announced=%s,
+              announced_at=CASE WHEN announced IS DISTINCT FROM %s OR announced_at IS NULL THEN now() ELSE announced_at END,
+              status='ready',error=NULL,updated_at=now()
+              WHERE match_id=%s AND kickoff_utc>now() AND NOT archived AND status<>'unavailable'
+              AND announced IS NOT DISTINCT FROM %s RETURNING announced_at""",
+              (Jsonb(xi),Jsonb(xi),mid,Jsonb(row["announced"]) if row["announced"] is not None else None)).fetchone()
+            if saved:
+                return {"status":"saved","message":"Επιτυχία! Βρέθηκαν και αποθηκεύτηκαν οι 22 επίσημοι βασικοί."}
+        else:
+            saved=db.execute("""UPDATE lineup_live_fixtures SET late_announced=%s,
+              late_announced_at=now(),updated_at=now(),error=NULL
+              WHERE match_id=%s AND kickoff_utc<=now() AND NOT archived AND status<>'unavailable'
+              AND announced IS NULL AND late_announced IS NULL RETURNING late_announced_at""",(Jsonb(xi),mid)).fetchone()
+            if saved:
+                return {"status":"late","message":"Βρέθηκαν οι 22 βασικοί μετά τη σέντρα. Σημειώθηκαν ως εκ των υστέρων ανάκτηση."}
+        current=db.execute("SELECT announced,late_announced,archived FROM lineup_live_fixtures WHERE match_id=%s",(mid,)).fetchone()
+        if current and (current["announced"] or current["late_announced"] or current["archived"]):
+            return {"status":"available","message":"Οι ενδεκάδες είναι ήδη διαθέσιμες. Διατηρήθηκε η αποθηκευμένη καταγραφή."}
+    return {"status":"waiting","message":"Η κατάσταση του αγώνα άλλαξε κατά τον έλεγχο. Πάτησε ξανά για νέα συλλογή."}
 
 def precheck(row,stage):
     mid,league,e=row["match_id"],row["competition_code"],row["event"]
