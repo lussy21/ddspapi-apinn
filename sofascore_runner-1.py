@@ -1063,7 +1063,8 @@ def update_votes(
     only_blank=False, allow_fixture_lookup=True,
     minutes_window=None, mark_final=False,
     allow_paid_fallback=False, include_next_morning=False, report=None,
-    reuse_recent_fixtures=False,
+    reuse_recent_fixtures=False, retry_missing_only=False,
+    snapshot_window_end=None,
 ):
     stats = report if report is not None else {}
     stats.update(eligible=0, matched=0, unmapped=0, unmatched=0,
@@ -1142,7 +1143,12 @@ def update_votes(
             ).astimezone(GREECE_TZ)
         except ValueError:
             continue
-        if include_next_morning:
+        if retry_missing_only:
+            if str(sheet_item.get("sofa_value", "")).strip():
+                continue
+            if not (now + timedelta(minutes=5) < kickoff <= snapshot_window_end):
+                continue
+        elif include_next_morning:
             # The 12:30 Athens snapshot must also capture overnight fixtures
             # that start before the next day's snapshot, e.g. MLS/Argentina.
             if not (now < kickoff <= now + timedelta(hours=24)):
@@ -1361,6 +1367,9 @@ def update_votes(
         if only_blank and str(current[13] or "").strip():
             newly_preserved += 1
             continue
+        if retry_missing_only and item["kickoff"] <= datetime.now(GREECE_TZ) + timedelta(minutes=5):
+            print("SOFASCORE RETRY SKIPPED NEAR KICKOFF:", item["home"], "vs", item["away"])
+            continue
         vote_item = votes_by_event.get(str(item["sofa_event_id"]))
         if not vote_item:
             print("SOFASCORE VOTES NOT RETURNED:", item["home"], "vs", item["away"])
@@ -1547,17 +1556,31 @@ def run_daily_paid_sofa_snapshot(control, sheet, rows, book, apify_token, apinn_
     main.py. Execute only once each calendar day, use a small bounded random
     delay in the 12:25-12:35 window, and allow a 12:40 catch-up if earlier cron
     processing ran late. P3 is an independent owner/status marker; GAS owns P2.
-    A failed paid attempt is NOT retried automatically to protect the balance.
+    A partial/failed daily run permits one bounded catch-up for blank votes.
+    RETRY is recorded before any paid work and never repeated that day.
     """
-    if now.hour != 12 or not (25 <= now.minute <= 45):
+    initial_window = now.hour == 12 and 25 <= now.minute <= 45
+    retry_window = now.replace(hour=12, minute=45, second=0, microsecond=0) <= now <= now.replace(hour=15, minute=45, second=0, microsecond=0)
+    if not (initial_window or retry_window):
         return False
 
     day = now.date().isoformat()
     marker_prefix = f"RENDER SOFA {day} |"
     marker = str(control.acell("P3").value or "").strip()
+    retry = False
     if marker.startswith(marker_prefix):
-        print("SOFASCORE DAILY RENDER ALREADY ATTEMPTED:", marker, flush=True)
-        return True
+        previous_status = marker[len(marker_prefix):].strip().split(" |", 1)[0].strip()
+        if retry_window and previous_status in {"PARTIAL", "NO DATA", "ERROR"}:
+            retry = True
+        else:
+            print("SOFASCORE DAILY RENDER ALREADY ATTEMPTED:", marker, flush=True)
+            return True
+    elif not initial_window:
+        return False
+
+    if retry:
+        marker_prefix += " RETRY |"
+        print("SOFASCORE DAILY RETRY: missing votes only, one attempt", flush=True)
 
     if not apinn_key or not apify_token:
         reason = "APINN_API_KEY missing" if not apinn_key else "APIFY_TOKEN missing"
@@ -1587,7 +1610,7 @@ def run_daily_paid_sofa_snapshot(control, sheet, rows, book, apify_token, apinn_
             time.sleep(delay)
 
         # Refresh after the delay; never replace already filled/manual N values.
-        fresh_rows = read_sofa_rows(sheet)
+        fresh_rows = rows if retry else read_sofa_rows(sheet)
         before = {
             str(row[17]).strip(): str(row[13] if len(row) > 13 else "").strip()
             for row in fresh_rows[2:]
@@ -1602,6 +1625,9 @@ def run_daily_paid_sofa_snapshot(control, sheet, rows, book, apify_token, apinn_
             allow_paid_fallback=True,
             include_next_morning=True,
             report=report,
+            reuse_recent_fixtures=retry,
+            retry_missing_only=retry,
+            snapshot_window_end=now.replace(hour=12, minute=30, second=0, microsecond=0) + timedelta(days=1),
         )
         after_rows = read_sofa_rows(sheet)
         new_count = sum(
@@ -1691,7 +1717,7 @@ def main():
         print("SOFASCORE: APINN_API_KEY missing - vote snapshot skipped")
         return
 
-    print("SOFASCORE DAILY VOTES: RENDER ONCE DAILY NEAR 12:30 | PAID APIFY BACKUP")
+    print("SOFASCORE DAILY VOTES: 12:30 | ONE BOUNDED MISSING-VOTES RETRY | PAID APIFY BACKUP")
 
     # Automatic 90-minute SofaScore refresh remains disabled.
 
